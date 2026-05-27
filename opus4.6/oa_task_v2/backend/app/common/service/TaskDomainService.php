@@ -4,7 +4,7 @@ namespace app\common\service;
 
 use think\facade\Db;
 
-class TaskService
+class TaskDomainService
 {
     public function createTask(array $data, array $extra = []): int
     {
@@ -59,6 +59,99 @@ class TaskService
         if ($orderId) {
             $this->refreshOrderStatus((int)$orderId);
         }
+    }
+
+    public function updateProcurement(int $taskId, array $payload): void
+    {
+        $record = Db::table('task_procurements')->where('task_id', $taskId)->find();
+        $update = [];
+        $selectedSupplier = null;
+        if (array_key_exists('supplier_id', $payload)) {
+            $supplierId = $payload['supplier_id'] ? (int)$payload['supplier_id'] : null;
+            $update['supplier_id'] = $supplierId;
+            if ($supplierId) {
+                $selectedSupplier = Db::table('suppliers')->where('id', $supplierId)->find();
+                $update['supplier_name'] = $payload['supplier_name'] ?? ($selectedSupplier['name'] ?? null);
+            } else {
+                $update['supplier_name'] = $payload['supplier_name'] ?? null;
+            }
+        }
+        if (array_key_exists('purchase_price', $payload)) {
+            $price = $payload['purchase_price'];
+            if ($price === '' || $price === null) {
+                $update['purchase_price'] = null;
+            } elseif (!is_numeric($price)) {
+                throw new \InvalidArgumentException('采购价格格式不正确');
+            } else {
+                $update['purchase_price'] = round((float)$price, 2);
+            }
+        }
+        if (array_key_exists('currency', $payload)) {
+            $update['currency'] = $payload['currency'] ?: 'CNY';
+        }
+        if (array_key_exists('delivery_date', $payload)) {
+            $update['delivery_date'] = $payload['delivery_date'] ?: null;
+        }
+        if (array_key_exists('purchase_status', $payload)) {
+            $status = $payload['purchase_status'] ?: 'not_ordered';
+            $allowed = ['not_ordered', 'ordered', 'arrived'];
+            if (!in_array($status, $allowed, true)) {
+                throw new \InvalidArgumentException('采购状态不正确');
+            }
+            $update['purchase_status'] = $status;
+        }
+        if (array_key_exists('source_location', $payload)) {
+            $update['source_location'] = $payload['source_location'] ?: null;
+        }
+        if (empty($record)) {
+            $update['task_id'] = $taskId;
+            $update = array_merge([
+                'supplier_id'     => null,
+                'supplier_name'   => null,
+                'purchase_status' => 'not_ordered',
+                'currency'        => 'CNY',
+                'is_confidential' => 1,
+            ], $update);
+            Db::table('task_procurements')->insert($update);
+        } elseif (!empty($update)) {
+            Db::table('task_procurements')->where('task_id', $taskId)->update($update);
+        }
+
+        if (!$selectedSupplier) {
+            $supplierId = Db::table('task_procurements')->where('task_id', $taskId)->value('supplier_id');
+            if ($supplierId) {
+                $selectedSupplier = Db::table('suppliers')->where('id', $supplierId)->find();
+            }
+        }
+        if ($selectedSupplier && (int)($selectedSupplier['is_internal'] ?? 0) === 1 && !empty($selectedSupplier['factory_owner_id'])) {
+            $this->ensureFactoryOrderTask($taskId, (int)$selectedSupplier['factory_owner_id']);
+        }
+    }
+
+    public function appendAttachments(int $taskId, array $attachments): void
+    {
+        if (!$attachments) {
+            return;
+        }
+        $this->syncAttachments($taskId, $attachments);
+    }
+
+    public function refreshOrderStatus(int $orderId): void
+    {
+        if (empty($orderId)) {
+            return;
+        }
+        $unfinished = Db::table('tasks')
+            ->where('order_id', $orderId)
+            ->whereNotIn('status', ['completed', 'cancelled'])
+            ->count();
+        $newStatus = $unfinished > 0 ? 'in_progress' : 'completed';
+        Db::table('orders')
+            ->where('id', $orderId)
+            ->update([
+                'status'     => $newStatus,
+                'updated_at' => date('Y-m-d H:i:s'),
+            ]);
     }
 
     protected function syncTaskExtensions(int $taskId, string $type, array $extra): void
@@ -132,14 +225,6 @@ class TaskService
         }
     }
 
-    public function appendAttachments(int $taskId, array $attachments): void
-    {
-        if (!$attachments) {
-            return;
-        }
-        $this->syncAttachments($taskId, $attachments);
-    }
-
     protected function addLog(int $taskId, int $userId, string $action, string $message = ''): void
     {
         Db::table('task_logs')->insert([
@@ -148,141 +233,6 @@ class TaskService
             'action'     => $action,
             'message'    => $message,
             'created_at' => date('Y-m-d H:i:s'),
-        ]);
-    }
-
-    public function updateProcurement(int $taskId, array $payload): void
-    {
-        $record = Db::table('task_procurements')->where('task_id', $taskId)->find();
-        $update = [];
-        $selectedSupplier = null;
-        if (array_key_exists('supplier_id', $payload)) {
-            $supplierId = $payload['supplier_id'] ? (int)$payload['supplier_id'] : null;
-            $update['supplier_id'] = $supplierId;
-            if ($supplierId) {
-                $selectedSupplier = Db::table('suppliers')->where('id', $supplierId)->find();
-                $update['supplier_name'] = $payload['supplier_name'] ?? ($selectedSupplier['name'] ?? null);
-            } else {
-                $update['supplier_name'] = $payload['supplier_name'] ?? null;
-            }
-        }
-        if (array_key_exists('purchase_price', $payload)) {
-            $price = $payload['purchase_price'];
-            if ($price === '' || $price === null) {
-                $update['purchase_price'] = null;
-            } elseif (!is_numeric($price)) {
-                throw new \InvalidArgumentException('采购价格格式不正确');
-            } else {
-                $update['purchase_price'] = round((float)$price, 2);
-            }
-        }
-        if (array_key_exists('currency', $payload)) {
-            $update['currency'] = $payload['currency'] ?: 'CNY';
-        }
-        if (array_key_exists('delivery_date', $payload)) {
-            $update['delivery_date'] = $payload['delivery_date'] ?: null;
-        }
-        if (array_key_exists('purchase_status', $payload)) {
-            $status = $payload['purchase_status'] ?: 'not_ordered';
-            $allowed = ['not_ordered', 'ordered', 'arrived'];
-            if (!in_array($status, $allowed, true)) {
-                throw new \InvalidArgumentException('采购状态不正确');
-            }
-            $update['purchase_status'] = $status;
-        }
-        if (array_key_exists('source_location', $payload)) {
-            $update['source_location'] = $payload['source_location'] ?: null;
-        }
-        if (empty($record)) {
-            $update['task_id'] = $taskId;
-            $update = array_merge([
-                'supplier_id'     => null,
-                'supplier_name'   => null,
-                'purchase_status' => 'not_ordered',
-                'currency'        => 'CNY',
-                'is_confidential' => 1,
-            ], $update);
-            Db::table('task_procurements')->insert($update);
-        } elseif (!empty($update)) {
-            Db::table('task_procurements')->where('task_id', $taskId)->update($update);
-        }
-
-        if (!$selectedSupplier) {
-            $supplierId = Db::table('task_procurements')->where('task_id', $taskId)->value('supplier_id');
-            if ($supplierId) {
-                $selectedSupplier = Db::table('suppliers')->where('id', $supplierId)->find();
-            }
-        }
-        if ($selectedSupplier && (int)($selectedSupplier['is_internal'] ?? 0) === 1 && !empty($selectedSupplier['factory_owner_id'])) {
-            $this->ensureFactoryOrderTask($taskId, (int)$selectedSupplier['factory_owner_id']);
-        }
-    }
-
-    protected function refreshOrderStatus(?int $orderId): void
-    {
-        if (empty($orderId)) {
-            return;
-        }
-        $unfinished = Db::table('tasks')
-            ->where('order_id', $orderId)
-            ->whereNotIn('status', ['completed', 'cancelled'])
-            ->count();
-        $newStatus = $unfinished > 0 ? 'in_progress' : 'completed';
-        Db::table('orders')
-            ->where('id', $orderId)
-            ->update([
-                'status'     => $newStatus,
-                'updated_at' => date('Y-m-d H:i:s'),
-            ]);
-    }
-
-    protected function ensureFactoryOrderTask(int $procurementTaskId, int $factoryOwnerId): void
-    {
-        if ($factoryOwnerId <= 0) {
-            return;
-        }
-        $existing = Db::table('tasks')
-            ->where('parent_task_id', $procurementTaskId)
-            ->where('type', 'factory_order')
-            ->find();
-        if ($existing) {
-            if ((int)($existing['assigned_to'] ?? 0) !== $factoryOwnerId) {
-                Db::table('tasks')
-                    ->where('id', $existing['id'])
-                    ->update([
-                        'assigned_to' => $factoryOwnerId,
-                        'updated_at'  => date('Y-m-d H:i:s'),
-                    ]);
-            }
-            return;
-        }
-        $procTask = Db::table('tasks')->where('id', $procurementTaskId)->find();
-        if (!$procTask) {
-            return;
-        }
-        $productName = null;
-        if (!empty($procTask['order_product_id'])) {
-            $productName = Db::table('order_products')->where('id', $procTask['order_product_id'])->value('product_name');
-        }
-        $title = '工厂订单';
-        if ($productName) {
-            $title .= '-' . $productName;
-        }
-        $this->createTask([
-            'order_id'        => $procTask['order_id'],
-            'order_product_id'=> $procTask['order_product_id'],
-            'parent_task_id'  => $procurementTaskId,
-            'type'            => 'factory_order',
-            'title'           => $title,
-            'description'     => '系统根据供应商信息自动创建，请跟进生产排期。',
-            'assigned_to'     => $factoryOwnerId,
-            'created_by'      => $procTask['created_by'],
-            'status'          => 'pending',
-            'payload'         => [
-                'source'               => 'auto_factory_task',
-                'procurement_task_id'  => $procurementTaskId,
-                'supplier_type'        => 'internal',
-            ],
         ]);
     }
 
@@ -376,5 +326,55 @@ class TaskService
             }
             return $task;
         }, $rows);
+    }
+
+    protected function ensureFactoryOrderTask(int $procurementTaskId, int $factoryOwnerId): void
+    {
+        if ($factoryOwnerId <= 0) {
+            return;
+        }
+        $existing = Db::table('tasks')
+            ->where('parent_task_id', $procurementTaskId)
+            ->where('type', 'factory_order')
+            ->find();
+        if ($existing) {
+            if ((int)($existing['assigned_to'] ?? 0) !== $factoryOwnerId) {
+                Db::table('tasks')
+                    ->where('id', $existing['id'])
+                    ->update([
+                        'assigned_to' => $factoryOwnerId,
+                        'updated_at'  => date('Y-m-d H:i:s'),
+                    ]);
+            }
+            return;
+        }
+        $procTask = Db::table('tasks')->where('id', $procurementTaskId)->find();
+        if (!$procTask) {
+            return;
+        }
+        $productName = null;
+        if (!empty($procTask['order_product_id'])) {
+            $productName = Db::table('order_products')->where('id', $procTask['order_product_id'])->value('product_name');
+        }
+        $title = '工厂订单';
+        if ($productName) {
+            $title .= '-' . $productName;
+        }
+        $this->createTask([
+            'order_id'        => $procTask['order_id'],
+            'order_product_id'=> $procTask['order_product_id'],
+            'parent_task_id'  => $procurementTaskId,
+            'type'            => 'factory_order',
+            'title'           => $title,
+            'description'     => '系统根据供应商信息自动创建，请跟进生产排期。',
+            'assigned_to'     => $factoryOwnerId,
+            'created_by'      => $procTask['created_by'],
+            'status'          => 'pending',
+            'payload'         => [
+                'source'               => 'auto_factory_task',
+                'procurement_task_id'  => $procurementTaskId,
+                'supplier_type'        => 'internal',
+            ],
+        ]);
     }
 }

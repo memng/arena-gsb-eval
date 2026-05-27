@@ -4,7 +4,7 @@ namespace app\common\service;
 
 use think\facade\Db;
 
-class TaskService
+class TaskDomainService
 {
     public function createTask(array $data, array $extra = []): int
     {
@@ -284,6 +284,33 @@ class TaskService
                 'supplier_type'        => 'internal',
             ],
         ]);
+    }
+
+    /**
+     * 判断用户是否有权查看任务
+     *
+     * 规则：管理员可看所有；任务发起人 / 负责人可看；
+     *       关联订单的发起人 / 销售负责人可看。
+     */
+    public function canViewTask(array $taskRow, array $user): bool
+    {
+        if (\user_belongs_to_admin_dept($user)) {
+            return true;
+        }
+        $userId = (int)$user['id'];
+        if ((int)$taskRow['created_by'] === $userId
+            || (int)($taskRow['assigned_to'] ?? 0) === $userId
+        ) {
+            return true;
+        }
+        if (!empty($taskRow['order_id'])) {
+            if ((int)($taskRow['order_initiator_id'] ?? 0) === $userId
+                || (int)($taskRow['order_sales_owner_id'] ?? 0) === $userId
+            ) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public function formatTaskList(array $rows, bool $canSeeProcurement = false): array
